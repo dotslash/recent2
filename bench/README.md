@@ -12,6 +12,12 @@ This is what the benchmarks do
 - Run simple recent command 1000 times. So if this takes 150 secs, it means simple recent commands
   roughly take 0.15 secs to query the shell history. Given that I'm importing 200000 commands from "bash history",
   this number will be a reasonable approximation for what a user will notice. It's probably an upper bound.
+- For each batch of logged commands, also record the average time of one log-recent run. This comes from
+  what recent writes to `RECENT_LOG` (see "Track recent's latency" in the main README). It starts when
+  recent starts loading, so the time python itself takes to start is not included.
+
+The benchmark sets `PROMPT_COMMAND` itself. It keeps the database and the other files recent uses under `/tmp`,
+so it does not depend on, or change, how recent is set up on the machine.
 
 
 A more serious benchmark will need do do the following
@@ -33,18 +39,29 @@ A more serious benchmark will need do do the following
     ```
 
 ## Dependencies
-- [vmtouch](https://hoytech.com/vmtouch/): To modify the page cache.
+- [vmtouch](https://hoytech.com/vmtouch/): To reset the page cache before some of the measurements. It is
+  optional. Without it the page cache is not reset, so the results are faster than they are with a cold cache.
 - python3, tabulate: Same as recent2 
   
 ## Results
 
-```
-Metric          About                                                Avg  Range
---------------  ------------------------------------------------  ------  -------
-import.200000   Importing 200000 commands from bash history         1     1-1
-log.500.batch1  Logging 500 commands into recent. batch number 1   34     32-37
-log.500.batch2  Logging 500 commands into recent. batch number 2   33.67  31-37
-log.500.batch3  Logging 500 commands into recent. batch number 3   32     31-34
-query.1000      Querying 1000 commands from recent                119.5   118-121
+Measured on Linux with python 3.14, and without vmtouch, so the page cache was warm. Each number is the
+average of 3 runs of a version. The runs of the two versions were alternated, so that the machine being
+busy affects both the same way. "Before" is the code before `log-recent` read its arguments without argparse.
 
 ```
+Metric          About                                              Before  After
+--------------  ------------------------------------------------  ------- ------
+latency.batch   Average time of one log-recent run, in ms           17.06    4.85
+log.500.batch   Time to log 500 commands, in seconds                16.33   10.22
+import.200000  Time to import 200000 commands, in seconds           0.33    0.33
+query.1000     Time to run 1000 recent commands, in seconds        58.67   58.67
+
+```
+
+`latency.batch` and `log.500.batch` are the average of the 3 batches. `results.txt` has each batch on its
+own, for the current code.
+
+The first results, measured in 2020 on a mac laptop with an SSD, were 32 to 34 seconds for each log.500
+batch and 119.5 seconds for query.1000. They are not comparable to the numbers above, because the machine
+is different.

@@ -10,6 +10,17 @@ NUM_QUERIES_BY_2=500 # We will do 2*<this> number of queries.
 NUM_ITERATIONS=3 # We will run the benchmark this many times.
 FILE_DIR=$(dirname "$0")
 
+# recent does not run unless PROMPT_COMMAND is set. Same as in scripts/install_test.sh.
+export PROMPT_COMMAND='log-recent -r $? -c "$(HISTTIMEFORMAT= history 1)" -p $$'
+# The benchmark must neither depend on, nor change, how recent is set up on this machine.
+unset RECENT_DISABLE RECENT_NO_VERSION_CHECK RECENT_CUSTOM_PROMPT RECENT_ENV_VARS
+RECENT_DISABLE_FILE="/tmp/recent2_bench_$(uuidgen).disabled"
+RECENT_VERSION_CHECK_FILE="/tmp/recent2_bench_$(uuidgen).version"
+# recent writes down how long every log-recent run took here. See "Track recent's latency"
+# in README.md.
+RECENT_LOG="/tmp/recent2_bench_$(uuidgen).latency"
+export RECENT_DISABLE_FILE RECENT_VERSION_CHECK_FILE RECENT_LOG
+
 
 function log() {
   local now
@@ -25,6 +36,12 @@ function logAndWriteEvent() {
     echo "$eventName $now" >> "$LOG_FILE"
 }
 
+function logAndWriteValue() {
+    local metric=$1 value=$2
+    log "Metric $metric is $value"
+    echo "$metric value $value" >> "$LOG_FILE"
+}
+
 function logCommandsToRecent() {
     local numCmds=$1
     for (( i = 0; i < numCmds; i++ )); do
@@ -32,7 +49,18 @@ function logCommandsToRecent() {
     done
 }
 
+# The average time of one log-recent run, in ms. It comes from what recent writes to
+# RECENT_LOG. It starts when recent starts loading, so the time python takes to start is
+# not included.
+function average_log_latency() {
+    awk '{ total += $3; runs++ } END { if (runs) print total / runs }' "$RECENT_LOG"
+}
+
 function reset_cache() {
+    if ! command -v vmtouch > /dev/null; then
+        log "vmtouch is not installed, so the page cache is not reset. Results are faster than they are with a cold cache."
+        return
+    fi
     vmtouch -v $1
     vmtouch -e $1
     log "Reset page cache for $1"
@@ -63,9 +91,13 @@ function benchiter() {
 
     for li in {1..3} ; do
       reset_cache $RECENT_DB
+      rm -f "$RECENT_LOG"
       logAndWriteEvent "log.${WRITE_BATCH_SIZE}.batch${li} start"
       logCommandsToRecent $WRITE_BATCH_SIZE
       logAndWriteEvent "log.${WRITE_BATCH_SIZE}.batch${li} end"
+      if [ -s "$RECENT_LOG" ]; then
+        logAndWriteValue "latency.batch${li}" "$(average_log_latency)"
+      fi
     done
 
     log "Preparing bash history"
