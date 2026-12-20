@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+import time
+
+# Wall clock time when recent2 started loading. This is kept above the other imports so that
+# it includes the time to import them. It is used to measure how long operations take.
+# See log_latency.
+LOAD_STARTED_AT = time.perf_counter()
+
 import argparse
 import hashlib
 import json
@@ -7,10 +14,7 @@ import re
 import socket
 import sqlite3
 import sys
-import time
 from pathlib import Path
-
-from tabulate import tabulate
 
 
 class Term:
@@ -157,6 +161,9 @@ class Session:
     def __init__(self, pid, sequence):
         self.sequence = sequence
         self.empty = False
+        # True if log-recent has not seen this session before, i.e this is the first prompt of
+        # a new shell.
+        self.is_new = False
         self.id = Session.session_id_string(pid)
 
     def update(self, conn):
@@ -167,6 +174,7 @@ class Session:
             user = os.getenv('USER', '')
             c.execute(DB.INSERT_SESSION, [term, hostname, user, self.sequence, self.id])
             self.empty = True
+            self.is_new = True
         except sqlite3.IntegrityError:
             # Carriage returns need to be ignored
             expected_sequence = c.execute(DB.GET_SESSION_SEQUENCE, [self.id]).fetchone()[0]
@@ -300,6 +308,7 @@ def log(args_for_test=None):
 
 
 def log_command(command, pid, sequence, return_value, pwd):
+    entry_started_at = time.perf_counter()
     conn = create_connection()
     session = Session(pid, sequence)
     session.update(conn)
@@ -315,6 +324,78 @@ def log_command(command, pid, sequence, return_value, pwd):
 
     conn.commit()
     conn.close()
+    log_latency(entry_started_at, not session.empty, session.is_new)
+
+
+# Latency logs (https://github.com/dotslash/recent2/issues/54). Set RECENT_LOG to a file to
+# record how long every log-recent run took. One line is written per run, e.g
+#   2020-11-02T18:44:37Z log 66.4 8.1 logged=1 new_session=0
+# - total_ms (66.4 above) is the wall time of the run, starting from when recent2 started
+#   loading. The time python itself takes to start is not included. entry_ms (8.1) is the
+#   part of it spent storing the history entry. The rest is startup.
+# - A new shell runs log-recent for its first prompt, before the user runs any command in it.
+#   Those lines have new_session=1. total_ms of those lines is the latency recent adds when
+#   opening a new shell.
+# Old entries are dropped so that the log does not keep growing.
+LOG_RETENTION_DAYS = 7
+LOG_MAX_BYTES = 1024 * 1024
+# A line starts with a utc timestamp like 2020-11-02T18:44:37Z
+LOG_LINE_START = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')
+
+
+def utc_timestamp(epoch_secs):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch_secs))
+
+
+def prune_latency_log(path, cutoff):
+    """Drops the entries written before cutoff (a utc timestamp). If the log is still larger
+    than LOG_MAX_BYTES, keeps only its newest entries."""
+    with open(path) as f:
+        lines = f.readlines()
+    kept = []
+    size = 0
+    # Entries are in chronological order. Walk back from the newest one until an entry is too
+    # old, or the log is small enough.
+    for line in reversed(lines):
+        if size > LOG_MAX_BYTES / 2:
+            break
+        if not LOG_LINE_START.match(line):
+            continue  # Drop corrupt lines.
+        if line[:20] < cutoff:
+            break
+        kept.append(line)
+        size += len(line)
+    with open(path, 'w') as f:
+        f.writelines(reversed(kept))
+
+
+def log_latency(entry_started_at, entry_logged, new_session):
+    """Appends how long this log-recent run took to the file set in RECENT_LOG. Does nothing if
+    RECENT_LOG is not set."""
+    log_file = os.getenv('RECENT_LOG')
+    if not log_file:
+        return
+    now = time.time()
+    total_ms = (time.perf_counter() - LOAD_STARTED_AT) * 1000
+    entry_ms = (time.perf_counter() - entry_started_at) * 1000
+    line = (f'{utc_timestamp(now)} log {total_ms:.1f} {entry_ms:.1f} '
+            f'logged={int(entry_logged)} new_session={int(new_session)}\n')
+    try:
+        log_file = Path(log_file).expanduser()
+        with open(log_file, 'a+') as f:
+            f.seek(0)
+            first_line = f.readline()
+            # Timestamps are utc and have a fixed width, so they can be compared as strings.
+            cutoff = utc_timestamp(now - LOG_RETENTION_DAYS * 24 * 60 * 60)
+            is_valid = LOG_LINE_START.match(first_line) is not None
+            too_old = bool(first_line) and (not is_valid or first_line[:20] < cutoff)
+            too_big = os.fstat(f.fileno()).st_size > LOG_MAX_BYTES
+            if too_old or too_big:
+                prune_latency_log(log_file, cutoff)
+            f.write(line)
+    except OSError:
+        # A problem with the latency log must never stop recent from logging a command.
+        pass
 
 
 # Imports bash_history into RECENT_DB
@@ -639,6 +720,9 @@ def handle_recent_command(args, failure_exit_func):
                     print(f'{padded_cmd} # rtime@ {Term.YELLOW}{cmd_time}{Term.ENDC}')
     if args.detail:
         if 'json_data' not in columns_to_print:
+            # tabulate is only needed here, so it is not imported at startup. log-recent, which
+            # runs for every prompt, does not need it at all.
+            from tabulate import tabulate
             print(tabulate(detail_results, headers="keys"))
         else:
             for res in detail_results:

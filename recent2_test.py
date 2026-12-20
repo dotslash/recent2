@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import io
 import os
+import re
 import time
 import unittest
 import unittest.mock as mock
@@ -40,6 +41,8 @@ class TestBase(unittest.TestCase):
         IN_MEM_DB = 'file::memory:?cache=shared'
         os.environ['RECENT_DB'] = IN_MEM_DB
         os.environ['PROMPT_COMMAND'] = recent2.EXPECTED_PROMPT
+        # Tests that need the latency log set RECENT_LOG themselves.
+        os.environ.pop('RECENT_LOG', None)
 
         self._arg_parser = recent2.make_arg_parser_for_recent()
         self._shell_pid = int(time.time())
@@ -380,6 +383,52 @@ class RecentTest(TestBase):
         self.assertEqual(recent2.to_valid_unicode(valid_unicode_cmd), valid_unicode_cmd)
         rows = self._keep_alive_conn.execute("select command from commands").fetchall()
         self.assertEqual(rows, [('ls \ufffd', ), (valid_unicode_cmd, )])
+
+    def test_latency_log(self):
+        # https://github.com/dotslash/recent2/issues/54
+        log_file = Path("/tmp/{}".format(uuid.uuid1()))
+        # The latency log is off unless RECENT_LOG is set.
+        self.logCmd("not recorded in the latency log")
+        self.assertFalse(log_file.exists())
+
+        os.environ['RECENT_LOG'] = str(log_file)
+        try:
+            # log-recent runs for the first prompt of a new shell before the user runs any
+            # command in it. No entry is logged then and the line says new_session=1.
+            self.logCmd("first prompt of a new shell", shell_pid=12345)
+            self.logCmd("a command", shell_pid=12345)
+            lines = log_file.read_text().splitlines()
+            # The times are not deterministic. Check the rest of each line.
+            line_re = (r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ '
+                       r'log \d+\.\d \d+\.\d (logged=\d new_session=\d)')
+            self.assertEqual([re.fullmatch(line_re, line)[1] for line in lines],
+                             ["logged=0 new_session=1", "logged=1 new_session=0"])
+        finally:
+            del os.environ['RECENT_LOG']
+
+    def test_latency_log_retention(self):
+        log_file = Path("/tmp/{}".format(uuid.uuid1()))
+        os.environ['RECENT_LOG'] = str(log_file)
+        try:
+            now = time.time()
+            recent = '{} log 1.0 1.0 logged=1 new_session=0'.format(recent2.utc_timestamp(now))
+            # The first entry is older than the retention. It and the corrupt line are dropped
+            # the next time a line is logged.
+            old = '2020-01-01T00:00:00Z log 1.0 1.0 logged=1 new_session=0'
+            log_file.write_text('\n'.join([old, 'corrupt line', recent]) + '\n')
+            self.logCmd("cmd1")
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(lines[:-1], [recent])
+
+            # A log bigger than LOG_MAX_BYTES is trimmed down to its newest entries.
+            log_file.write_text('\n'.join([recent] * 10) + '\n')
+            with mock.patch.object(recent2, 'LOG_MAX_BYTES', 200):
+                self.logCmd("cmd2")
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(lines[0], recent)
+            self.assertTrue(1 < len(lines) <= 5, lines)
+        finally:
+            del os.environ['RECENT_LOG']
 
     def test_log_env_invalid_unicode(self):
         # A captured env var with invalid utf-8 used to be stored as-is and then poison

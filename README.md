@@ -139,6 +139,37 @@ CREATE INDEX command_dt_ind on commands (command_dt);
 - option1: `recent -sql 'command like "%git%" and command not like "%commit%"'`
 - option2: You can directly play around with sqlite `sqlite3 ~/.recent.db "select * from commands limit 10"`
 
+### Track recent's latency
+
+Set `RECENT_LOG` to a file to record how long every `log-recent` run took.
+
+```sh
+export RECENT_LOG=~/.recent.log
+```
+
+One line is written per prompt, for example
+
+```
+2020-11-02T18:44:37Z log 66.4 8.1 logged=1 new_session=0
+```
+
+- The first number (66.4) is the total time of the run in milliseconds, starting from when
+  recent started loading. This is the latency recent adds to a prompt. The time python itself
+  takes to start is not included.
+- The second number (8.1) is the part of it spent storing the history entry. The rest is
+  startup time.
+- `new_session=1` marks the first run in a new shell. The total time of those lines is the
+  latency recent adds when you open a new shell.
+
+Entries older than 7 days are dropped, and the log is kept small. To see the numbers
+
+```sh
+# Average latency added when opening a new shell
+awk '/new_session=1/ {s+=$3; n++} END {if (n) print s/n " ms over " n " shells"}' ~/.recent.log
+# Average time to log a history entry
+awk '/logged=1/ {s+=$4; n++} END {if (n) print s/n " ms over " n " entries"}' ~/.recent.log
+```
+
 ### FAQs
 
 **Q**: Can I have a custom location to store my history sqlite file?   
