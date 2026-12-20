@@ -46,6 +46,9 @@ class TestBase(unittest.TestCase):
         os.environ.pop('RECENT_LOG', None)
         # Queries save the version check state in their own file.
         os.environ['RECENT_VERSION_CHECK_FILE'] = "/tmp/{}".format(uuid.uuid1())
+        # Tests that turn logging off use their own marker file.
+        os.environ['RECENT_DISABLE_FILE'] = "/tmp/{}".format(uuid.uuid1())
+        os.environ.pop('RECENT_DISABLE', None)
 
         self._arg_parser = recent2.make_arg_parser_for_recent()
         self._shell_pid = int(time.time())
@@ -467,6 +470,53 @@ class RecentTest(TestBase):
             elif "cmd2" in r:
                 cmd2_found = True
         self.assertTrue(cmd1_found and cmd2_found)
+
+    def logViaEntryPoint(self, cmd):
+        """Logs cmd the way log-recent does when bash calls it."""
+        self._sequence += 1
+        command = "{} {}".format(self._sequence, cmd)
+        recent2.log(["-r", "0", "-c", command, "-p", str(self._shell_pid)])
+
+    @tests_option("disable")
+    @tests_option("enable")
+    def test_turn_logging_off_and_on(self):
+        # https://github.com/dotslash/recent2/issues/46
+        marker = Path(os.environ['RECENT_DISABLE_FILE'])
+        self.logCmd("logged before disabling")
+
+        # recent --disable turns logging off until recent --enable is run.
+        warning, endc = recent2.Term.WARNING, recent2.Term.ENDC
+        turned_off = ("recent: logging of history is turned off. "
+                      "Run `recent --enable` to turn it back on")
+        self.assertEqual(self.query("--disable"), [warning + turned_off + endc])
+        self.assertTrue(marker.exists())
+        # log-recent logs nothing now. It returns before parsing its arguments.
+        self.logViaEntryPoint("not logged")
+        recent2.log(["--not an option of log-recent"])
+        self.check_without_ts(self.query(""), ["logged before disabling"])
+        # recent says that logging is off, so that it does not look broken.
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            self.check_without_ts(self.query(""), ["logged before disabling"])
+        self.assertIn('logging of history is turned off', fake_err.getvalue())
+
+        # recent --enable turns logging back on.
+        self.assertEqual(self.query("--enable"),
+                         [recent2.Term.OKGREEN + "recent: logging of history is turned on" + endc])
+        self.assertFalse(marker.exists())
+        self.logCmd("logged after enabling")
+        self.check_without_ts(self.query(""), ["logged before disabling", "logged after enabling"])
+
+    def test_disable_logging_for_one_shell(self):
+        # RECENT_DISABLE turns logging off only for shells that have it set.
+        self.logCmd("logged before")
+        os.environ['RECENT_DISABLE'] = '1'
+        self.logViaEntryPoint("not logged")
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            self.check_without_ts(self.query(""), ["logged before"])
+        self.assertIn('RECENT_DISABLE is set', fake_err.getvalue())
+        del os.environ['RECENT_DISABLE']
+        self.logCmd("logged after")
+        self.check_without_ts(self.query(""), ["logged before", "logged after"])
 
     def test_help_links_to_discussions(self):
         # https://github.com/dotslash/recent2/issues/56

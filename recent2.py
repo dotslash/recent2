@@ -284,8 +284,41 @@ def envvars_to_log():
     }  # yapf: disable
 
 
+def logging_disabled_marker():
+    """recent --disable creates this file to turn logging off. recent --enable removes it."""
+    return Path(os.environ.get('RECENT_DISABLE_FILE', '~/.recent_disabled')).expanduser()
+
+
+LOGGING_TURNED_OFF = ('recent: logging of history is turned off. '
+                      'Run `recent --enable` to turn it back on')
+
+
+def logging_disabled():
+    """Returns True if logging of history is turned off with recent --disable, or with the
+    RECENT_DISABLE environment variable. https://github.com/dotslash/recent2/issues/46"""
+    return bool(os.environ.get('RECENT_DISABLE')) or logging_disabled_marker().exists()
+
+
+def turn_logging_on_or_off(enable):
+    """Turns logging of history on or off. See recent --disable and recent --enable."""
+    marker = logging_disabled_marker()
+    if enable:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        print(Term.OKGREEN + 'recent: logging of history is turned on' + Term.ENDC)
+    else:
+        marker.touch()
+        print(Term.WARNING + LOGGING_TURNED_OFF + Term.ENDC)
+
+
 # Entry point to recent-log command.
 def log(args_for_test=None):
+    if logging_disabled():
+        # Logging is turned off with recent --disable or RECENT_DISABLE. Do nothing. This
+        # runs for every prompt, so do not do anything slow before this check.
+        return
     parser = argparse.ArgumentParser()
     parser.add_argument('-r',
                         '--return_value',
@@ -611,6 +644,13 @@ def make_arg_parser_for_recent():
                         default=[])
     parser.add_argument('--dedup', action='store_true', help=('ok'))
 
+    # Turn logging of history off and on. See logging_disabled.
+    on_or_off = parser.add_mutually_exclusive_group()
+    on_or_off.add_argument('--disable',
+                           action='store_true',
+                           help='Turn off logging of history until recent --enable is run')
+    on_or_off.add_argument('--enable', action='store_true', help='Turn logging of history back on')
+
     # CONTROL OUTPUT FORMAT
     # Hide time. This makes copy-pasting simpler.
     parser.add_argument('--hide_time',
@@ -671,7 +711,19 @@ def make_output_tolerant():
 
 def handle_recent_command(args, failure_exit_func):
     make_output_tolerant()
+    if args.disable or args.enable:
+        # Nothing else to do. Do not check the prompt or the database for this.
+        turn_logging_on_or_off(args.enable)
+        return
     check_prompt(args.debug)  # Fail the command if PROMPT_COMMAND is not set
+    if logging_disabled():
+        # Tell the user why new commands do not show up. stderr, so that the output of recent
+        # can still be copied and piped.
+        if os.environ.get('RECENT_DISABLE'):
+            message = 'recent: RECENT_DISABLE is set, so history is not logged'
+        else:
+            message = LOGGING_TURNED_OFF
+        print(Term.WARNING + message + Term.ENDC, file=sys.stderr)
     conn = create_connection()
     # Install REGEXP sqlite UDF.
     conn.create_function("REGEXP", 2, regexp)

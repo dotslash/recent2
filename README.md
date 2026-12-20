@@ -114,6 +114,9 @@ recent -re git.*commit
   3. `recent git --status_num 1` or `recent git -stn 1` returns only the git commands that have exit status 1.
 - `recent git --return_self`. By default `recent` commands are not displayed in the output. Pass the `return_self` to change that.
 - `recent git -w ~/code`. This returns only the commands that were executed with `~/code` as current working directory.
+- Turn off logging of history with `recent --disable`, and turn it on again with `recent --enable`.
+  While logging is off `recent` tells you so, since new commands will not show up. To turn off
+  logging for one shell only, run `export RECENT_DISABLE=1` in that shell.
 - Filter the commands by execution date by doing `recent git -d 2019` or `recent git -d 2019-10` or `recent git -d 2019-10-04`
 - By default recent prints command timestamp and the command in the output. Use `recent git --hide_time` or `recent git -ht` to hide the command timestamp. This is useful when copy-pasting commands from output.
 - Copy paste errors into the shell can result in random junk coming up 
