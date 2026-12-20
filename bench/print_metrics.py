@@ -14,6 +14,7 @@ def tryInt(inp):
 
 ABOUT_METRICS = {
     "import": "Importing {n} commands from bash history",
+    "latency": "Average time of one log-recent run in batch number {batchnum}, in ms",
     "log": "Logging {n} commands into recent. batch number {batchnum}",
     "query": "Querying {n} commands from recent",
 }
@@ -54,8 +55,12 @@ if __name__ == '__main__':
     metrics = defaultdict(list)
     metric_start_time = {}
     for line in lines:
-        metric, event, event_time = line.split(" ")
-        event_time = int(event_time)
+        metric, event, value = line.split(" ")
+        if event == "value":
+            # A metric that was measured directly, instead of timed from start to end.
+            metrics[metric].append(float(value))
+            continue
+        event_time = int(value)
         if event == "start":
             metric_start_time[metric] = event_time
         else:

@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import os
 import re
+import subprocess
 import sys
 import time
 import unittest
@@ -390,6 +391,35 @@ class RecentTest(TestBase):
         rows = self._keep_alive_conn.execute("select command from commands").fetchall()
         self.assertEqual(rows, [('ls \ufffd', ), (valid_unicode_cmd, )])
 
+    def test_json_data_stored(self):
+        # json is only imported when env vars were captured. What is stored must be the same
+        # either way.
+        def stored_json_data():
+            return self._keep_alive_conn.execute("select json_data from commands").fetchall()
+
+        with mock.patch('recent2.envvars_to_log', return_value={'RECENT_X': 'say "hi"'}):
+            self.logCmd("with env")
+        with mock.patch('recent2.envvars_to_log', return_value={}):
+            self.logCmd("without env")
+        # sqlite's json() function stores the text without spaces.
+        self.assertEqual(stored_json_data(), [('{"env":{"RECENT_X":"say \\"hi\\""}}', ),
+                                              ('{"env":{}}', )])
+
+    def test_importing_recent2_does_not_import_what_log_recent_does_not_need(self):
+        # log-recent runs for every prompt. Each of these modules costs time to import, and
+        # log-recent does not need them for the arguments bash passes. Compare with what
+        # python had already loaded, because a system can preload modules at startup.
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(recent2.__file__)))
+        code = ("import sys; before = set(sys.modules); import recent2; "
+                "print(sorted(m for m in ('argparse', 'json', 'pathlib', 'tabulate') "
+                "if m in sys.modules and m not in before))")
+        result = subprocess.run([sys.executable, "-c", code],
+                                env=env,
+                                capture_output=True,
+                                text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "[]")
+
     def test_latency_log(self):
         # https://github.com/dotslash/recent2/issues/54
         log_file = Path("/tmp/{}".format(uuid.uuid1()))
@@ -607,6 +637,23 @@ class LogCommandTest(TestBase):
         self.assertEqual(recent2.parse_history(" 123   " + cmd), (123, cmd))
         self.assertEqual(recent2.parse_history(" 12  " + cmd), (12, cmd))
         self.assertEqual(recent2.parse_history("no_number " + cmd), (None, None))
+
+    def test_parse_log_args(self):
+        # bash calls log-recent as `log-recent -r $? -c "..." -p $$` for every prompt.
+        prompt_args = ["-r", "127", "-c", " 5 ls -l", "-p", "4556"]
+        # argparse takes about 17 ms to build on python 3.14. The arguments of a prompt are
+        # read without it.
+        with mock.patch.dict(sys.modules, {"argparse": None}):  # importing argparse would fail
+            self.assertEqual(recent2.parse_log_args(prompt_args), (127, " 5 ls -l", 4556))
+
+        # Anything else is left to argparse: another order, missing arguments, --help.
+        self.assertEqual(recent2.parse_log_args(["-p", "5", "-r", "0", "-c", "cmd"]), (0, "cmd", 5))
+        self.assertEqual(recent2.parse_log_args([]), (0, "", 0))
+        with mock.patch("sys.stderr", new=io.StringIO()) as fake_err:
+            with self.assertRaises(SystemExit) as cm:
+                recent2.parse_log_args(["-r", "not a number", "-c", "cmd", "-p", "5"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("invalid int value", fake_err.getvalue())
 
 
 class ImportBashHistory(TestBase):
