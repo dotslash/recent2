@@ -45,23 +45,28 @@ A more serious benchmark will need do do the following
   
 ## Results
 
-Measured on Linux with python 3.14, and without vmtouch, so the page cache was warm. Each number is the
-average of 3 runs of a version. The runs of the two versions were alternated, so that the machine being
-busy affects both the same way. "Before" is the code before `log-recent` read its arguments without argparse.
+Before and after `log-recent` read its arguments without argparse.
+
+The two columns were measured on different machines. "Before" is what this file documented before
+the change. It was measured in 2020 on a mac laptop with an SSD. "After" was measured on Linux with
+python 3.14, and without vmtouch, so with a warm page cache. `results.txt` has the "After" numbers.
+Because the machines are different, the difference between the columns is not only because of the
+change. For example, importing and querying did not change, but they are faster in the "After" column.
+The latency rows are new, so they have no "Before" number.
 
 ```
-Metric          About                                              Before  After
---------------  ------------------------------------------------  ------- ------
-latency.batch   Average time of one log-recent run, in ms           17.06    4.85
-log.500.batch   Time to log 500 commands, in seconds                16.33   10.22
-import.200000  Time to import 200000 commands, in seconds           0.33    0.33
-query.1000     Time to run 1000 recent commands, in seconds        58.67   58.67
-
+Metric          About                                                         Before      After
+--------------  ------------------------------------------------------------  --------  -------
+import.200000   Importing 200000 commands from bash history, in seconds       1            0.33
+latency.batch1  Average time of one log-recent run in batch number 1, in ms   -            5.06
+latency.batch2  Average time of one log-recent run in batch number 2, in ms   -            4.79
+latency.batch3  Average time of one log-recent run in batch number 3, in ms   -            4.71
+log.500.batch1  Logging 500 commands into recent. batch number 1, in seconds  34          10.67
+log.500.batch2  Logging 500 commands into recent. batch number 2, in seconds  33.67       10.33
+log.500.batch3  Logging 500 commands into recent. batch number 3, in seconds  32           9.67
+query.1000      Querying 1000 commands from recent, in seconds                119.5       58.67
 ```
 
-`latency.batch` and `log.500.batch` are the average of the 3 batches. `results.txt` has each batch on its
-own, for the current code.
-
-The first results, measured in 2020 on a mac laptop with an SSD, were 32 to 34 seconds for each log.500
-batch and 119.5 seconds for query.1000. They are not comparable to the numbers above, because the machine
-is different.
+To see the effect of the change alone, both versions were also run on the same Linux machine, with
+the runs of the two versions alternated. There, logging 500 commands took 16.33 seconds before and
+10.22 seconds after. One `log-recent` run took 17.06 ms before and 4.85 ms after, measured inside recent.
