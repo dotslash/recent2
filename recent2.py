@@ -741,6 +741,142 @@ def handle_recent_command(args, failure_exit_func):
         print("To replicate(ish) this output run the following sqlite command")
         print("""sqlite3 ~/.recent.db "{}" """.format('; '.join(queries_executed)))
     conn.close()
+    check_latest_version()
+
+
+# Version check (https://github.com/dotslash/recent2/issues/50). recent checks PyPI for a newer
+# version once in a while and suggests to upgrade. The check needs the network, so it runs in a
+# detached background process and recent never waits for it. The result is saved in a small
+# file and suggested the next time recent runs. Set RECENT_NO_VERSION_CHECK to turn this off.
+VERSION_CHECK_INTERVAL_DAYS = 7
+VERSION_CHECK_TIMEOUT_SECS = 5
+LATEST_VERSION_URL = 'https://pypi.org/pypi/recent2/json'
+
+
+def version_check_state_path():
+    return Path(os.environ.get('RECENT_VERSION_CHECK_FILE', '~/.recent_version_check')).expanduser()
+
+
+def read_version_check_state():
+    """Returns the saved state of the version check, e.g {"last_checked": 1604323477,
+    "latest": "1.1.0", "notified": true}. Returns {} if there is no usable state."""
+    try:
+        state = json.loads(version_check_state_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def write_version_check_state(state):
+    try:
+        version_check_state_path().write_text(json.dumps(state))
+    except OSError:
+        # e.g a read only home. Not saving the state is not a problem. The version will be
+        # checked again later.
+        pass
+
+
+def is_newer_version(version, other_version):
+    """Returns True if a version like 1.10.0 is newer than other_version like 1.9.9."""
+    def numbers(v):
+        try:
+            return tuple(int(part) for part in v.split('.'))
+        except (AttributeError, ValueError):
+            return None
+
+    version, other_version = numbers(version), numbers(other_version)
+    return version is not None and other_version is not None and version > other_version
+
+
+def installed_version():
+    """Returns the version of recent2 that is installed, or None if it cannot be found."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # python < 3.8
+        try:
+            import pkg_resources
+            return pkg_resources.get_distribution('recent2').version
+        except Exception:
+            return None
+    try:
+        return version('recent2')
+    except PackageNotFoundError:
+        return None
+
+
+def fetch_latest_version():
+    """Returns the latest version of recent2 on PyPI."""
+    import urllib.request
+    with urllib.request.urlopen(LATEST_VERSION_URL, timeout=VERSION_CHECK_TIMEOUT_SECS) as response:
+        return json.loads(response.read().decode('utf-8'))['info']['version']
+
+
+def update_latest_version():
+    """Checks PyPI for the latest version and saves it. This runs in the background process
+    started by check_latest_version."""
+    try:
+        latest = fetch_latest_version()
+    except (OSError, ValueError, KeyError):
+        # e.g there is no network, or PyPI did not answer properly. The version will be
+        # checked again later.
+        return
+    state = read_version_check_state()
+    state.setdefault('last_checked', time.time())
+    state['latest'] = latest
+    state['notified'] = False
+    write_version_check_state(state)
+
+
+def start_version_check_in_background():
+    """Starts a process that checks PyPI for the latest version. The process is detached, so
+    recent does not wait for the network."""
+    if not sys.executable:
+        return
+    import subprocess
+    try:
+        options = {'start_new_session': True}
+        if os.name == 'nt':
+            options = {
+                'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            }
+        subprocess.Popen([sys.executable, '-c', 'import recent2; recent2.update_latest_version()'],
+                         stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         **options)
+    except OSError:
+        # e.g python cannot be started. The version will be checked again later.
+        pass
+
+
+def check_latest_version():
+    """Suggests upgrading if a newer version of recent was found. If the last check was a
+    while ago, starts a background check for a newer version."""
+    if os.environ.get('RECENT_NO_VERSION_CHECK'):
+        return
+    now = time.time()
+    state = read_version_check_state()
+    if not state:
+        # recent was installed, or the state was lost, recently. There is no need to check yet.
+        write_version_check_state({'last_checked': now})
+        return
+    if state.get('latest') and not state.get('notified'):
+        # The background check found a version. Suggest it only once, and only if it is newer
+        # than the installed one. e.g the user may have upgraded since the check.
+        current = installed_version()
+        if current and is_newer_version(state['latest'], current):
+            message = ('recent: version {} is available. Upgrade with '
+                       '`pip3 install --upgrade recent2`').format(state['latest'])
+            # Go to stderr so that the output of recent can still be copied and piped.
+            print(Term.WARNING + message + Term.ENDC, file=sys.stderr)
+        state['notified'] = True
+        write_version_check_state(state)
+    if now - state.get('last_checked', 0) > VERSION_CHECK_INTERVAL_DAYS * 24 * 60 * 60:
+        state['last_checked'] = now
+        # Save this before starting the check. If the check fails, e.g python cannot be
+        # started, it is not retried until the next interval.
+        write_version_check_state(state)
+        start_version_check_in_background()
 
 
 def main():

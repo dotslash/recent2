@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import os
 import re
+import sys
 import time
 import unittest
 import unittest.mock as mock
@@ -43,6 +44,8 @@ class TestBase(unittest.TestCase):
         os.environ['PROMPT_COMMAND'] = recent2.EXPECTED_PROMPT
         # Tests that need the latency log set RECENT_LOG themselves.
         os.environ.pop('RECENT_LOG', None)
+        # Queries save the version check state in their own file.
+        os.environ['RECENT_VERSION_CHECK_FILE'] = "/tmp/{}".format(uuid.uuid1())
 
         self._arg_parser = recent2.make_arg_parser_for_recent()
         self._shell_pid = int(time.time())
@@ -621,6 +624,107 @@ class ImportBashHistory(TestBase):
         # Import marker exists => failure
         stdout = self.import_history(expect_failure=True)
         self.assertTrue('Bash history already imported' in stdout)
+
+
+class VersionCheckTest(unittest.TestCase):
+    # https://github.com/dotslash/recent2/issues/50
+    def setUp(self) -> None:
+        self.state_file = Path("/tmp/{}".format(uuid.uuid1()))
+        os.environ['RECENT_VERSION_CHECK_FILE'] = str(self.state_file)
+        os.environ.pop('RECENT_NO_VERSION_CHECK', None)
+
+    def check(self):
+        """Runs check_latest_version and returns what it printed to stderr."""
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            recent2.check_latest_version()
+        return fake_err.getvalue().strip()
+
+    def state(self):
+        return recent2.read_version_check_state()
+
+    def test_no_check_for_a_new_install(self):
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            self.assertEqual(self.check(), '')
+            start.assert_not_called()
+        # The first check is due an interval after the install.
+        self.assertLess(time.time() - self.state()['last_checked'], 5)
+
+    def test_no_version_check_env_var(self):
+        os.environ['RECENT_NO_VERSION_CHECK'] = '1'
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            self.assertEqual(self.check(), '')
+            start.assert_not_called()
+        self.assertFalse(self.state_file.exists())
+
+    def test_check_runs_in_background_once_in_a_while(self):
+        interval = recent2.VERSION_CHECK_INTERVAL_DAYS * 24 * 60 * 60
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            # The last check was a while ago, but not an interval ago.
+            recent2.write_version_check_state({'last_checked': time.time() - interval + 60})
+            self.check()
+            start.assert_not_called()
+
+            # An interval has passed since the last check.
+            recent2.write_version_check_state({'last_checked': time.time() - interval - 60})
+            self.assertEqual(self.check(), '')
+            start.assert_called_once()
+            # The check is not started again right away.
+            self.check()
+            start.assert_called_once()
+        self.assertLess(time.time() - self.state()['last_checked'], 5)
+
+    def test_background_process_is_detached(self):
+        with mock.patch('subprocess.Popen') as popen:
+            recent2.start_version_check_in_background()
+        popen.assert_called_once()
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][:2], [sys.executable, '-c'])
+        self.assertIn('recent2.update_latest_version()', args[0][2])
+        if os.name != 'nt':
+            # recent must not have to wait for the process, or the network.
+            self.assertTrue(kwargs['start_new_session'])
+
+    def test_suggests_upgrade_once(self):
+        recent2.write_version_check_state({'last_checked': time.time(), 'latest': '99.0.0'})
+        with mock.patch('recent2.installed_version', return_value='1.0.2') as installed:
+            self.assertIn('recent: version 99.0.0 is available', self.check())
+            self.assertTrue(self.state()['notified'])
+            # It is not suggested again until the next check finds a version.
+            self.assertEqual(self.check(), '')
+            installed.assert_called_once()
+
+    def test_no_suggestion_when_up_to_date(self):
+        # e.g the user upgraded after the check ran.
+        recent2.write_version_check_state({'last_checked': time.time(), 'latest': '1.0.2'})
+        with mock.patch('recent2.installed_version', return_value='1.0.2'):
+            self.assertEqual(self.check(), '')
+        self.assertTrue(self.state()['notified'])
+
+    def test_update_latest_version(self):
+        recent2.write_version_check_state({'last_checked': 5})
+        with mock.patch('recent2.fetch_latest_version', return_value='1.1.0'):
+            recent2.update_latest_version()
+        self.assertEqual(self.state(), {'last_checked': 5, 'latest': '1.1.0', 'notified': False})
+
+        # Network errors are ignored. The version is checked again later.
+        recent2.write_version_check_state({'last_checked': 5})
+        with mock.patch('recent2.fetch_latest_version', side_effect=OSError('no network')):
+            recent2.update_latest_version()
+        self.assertEqual(self.state(), {'last_checked': 5})
+
+    def test_is_newer_version(self):
+        self.assertTrue(recent2.is_newer_version('1.0.3', '1.0.2'))
+        self.assertTrue(recent2.is_newer_version('1.10.0', '1.9.9'))
+        self.assertFalse(recent2.is_newer_version('1.0.2', '1.0.2'))
+        self.assertFalse(recent2.is_newer_version('1.0.2', '1.0.3'))
+        # Versions that cannot be compared are not reported as newer.
+        self.assertFalse(recent2.is_newer_version('not a version', '1.0.2'))
+        self.assertFalse(recent2.is_newer_version(None, '1.0.2'))
+
+    def test_installed_version(self):
+        version = recent2.installed_version()
+        # recent2 may not be installed, e.g when the tests run from a checkout.
+        self.assertTrue(version is None or isinstance(version, str))
 
 
 if __name__ == '__main__':

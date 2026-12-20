@@ -179,6 +179,11 @@ awk '/logged=1/ {s+=$4; n++} END {if (n) print s/n " ms over " n " entries"}' ~/
 **A**: This is basically https://github.com/dotslash/recent2/issues/32. Set RECENT_CUSTOM_PROMPT environment variable 
        to a non empty value.
 
+**Q**: `recent` suggests me to upgrade. Can I turn this off?   
+**A**: Once in a while `recent` checks PyPI for a newer version and suggests to upgrade. The check runs
+       in the background, `recent` never waits for the network. Set the RECENT_NO_VERSION_CHECK environment
+       variable to a non empty value to turn it off.
+
 ## Dev installation instructions
 
 ```sh
