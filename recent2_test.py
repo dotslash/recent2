@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import os
 import re
+import subprocess
 import sys
 import time
 import unittest
@@ -389,6 +390,35 @@ class RecentTest(TestBase):
         self.assertEqual(recent2.to_valid_unicode(valid_unicode_cmd), valid_unicode_cmd)
         rows = self._keep_alive_conn.execute("select command from commands").fetchall()
         self.assertEqual(rows, [('ls \ufffd', ), (valid_unicode_cmd, )])
+
+    def test_json_data_stored(self):
+        # json is only imported when env vars were captured. What is stored must be the same
+        # either way.
+        def stored_json_data():
+            return self._keep_alive_conn.execute("select json_data from commands").fetchall()
+
+        with mock.patch('recent2.envvars_to_log', return_value={'RECENT_X': 'say "hi"'}):
+            self.logCmd("with env")
+        with mock.patch('recent2.envvars_to_log', return_value={}):
+            self.logCmd("without env")
+        # sqlite's json() function stores the text without spaces.
+        self.assertEqual(stored_json_data(), [('{"env":{"RECENT_X":"say \\"hi\\""}}', ),
+                                              ('{"env":{}}', )])
+
+    def test_importing_recent2_does_not_import_what_log_recent_does_not_need(self):
+        # log-recent runs for every prompt. Each of these modules costs time to import, and
+        # log-recent does not need them for the arguments bash passes. Compare with what
+        # python had already loaded, because a system can preload modules at startup.
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(recent2.__file__)))
+        code = ("import sys; before = set(sys.modules); import recent2; "
+                "print(sorted(m for m in ('argparse', 'json', 'pathlib', 'tabulate') "
+                "if m in sys.modules and m not in before))")
+        result = subprocess.run([sys.executable, "-c", code],
+                                env=env,
+                                capture_output=True,
+                                text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "[]")
 
     def test_latency_log(self):
         # https://github.com/dotslash/recent2/issues/54

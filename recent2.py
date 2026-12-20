@@ -6,14 +6,14 @@ import time
 # See log_latency.
 LOAD_STARTED_AT = time.perf_counter()
 
+# pathlib and json are not imported when recent2 loads. log-recent runs for every prompt and
+# does not need them unless RECENT_ENV_VARS is set. They are imported where they are used.
 import hashlib
-import json
 import os
 import re
 import socket
 import sqlite3
 import sys
-from pathlib import Path
 
 
 class Term:
@@ -264,6 +264,9 @@ def to_valid_unicode(text):
 
 def envvars_to_log():
     envvar_whitelist = {k.strip() for k in os.getenv('RECENT_ENV_VARS', '').split(',') if k.strip()}
+    if envvar_whitelist:
+        # Only the patterns in RECENT_ENV_VARS need pathlib.
+        from pathlib import Path
 
     def is_var_interesting(name: str):
         # Anything starting with RECENT_ is welcome.
@@ -283,19 +286,26 @@ def envvars_to_log():
     }  # yapf: disable
 
 
-def logging_disabled_marker():
-    """recent --disable creates this file to turn logging off. recent --enable removes it."""
-    return Path(os.environ.get('RECENT_DISABLE_FILE', '~/.recent_disabled')).expanduser()
-
-
-LOGGING_TURNED_OFF = ('recent: logging of history is turned off. '
-                      'Run `recent --enable` to turn it back on')
+DEFAULT_DISABLE_FILE = '~/.recent_disabled'
 
 
 def logging_disabled():
     """Returns True if logging of history is turned off with recent --disable, or with the
     RECENT_DISABLE environment variable. https://github.com/dotslash/recent2/issues/46"""
-    return bool(os.environ.get('RECENT_DISABLE')) or logging_disabled_marker().exists()
+    # This runs for every prompt. pathlib is not used here because importing it costs a few
+    # ms per prompt.
+    marker = os.path.expanduser(os.environ.get('RECENT_DISABLE_FILE', DEFAULT_DISABLE_FILE))
+    return bool(os.environ.get('RECENT_DISABLE')) or os.path.exists(marker)
+
+
+def logging_disabled_marker():
+    """recent --disable creates this file to turn logging off. recent --enable removes it."""
+    from pathlib import Path
+    return Path(os.environ.get('RECENT_DISABLE_FILE', DEFAULT_DISABLE_FILE)).expanduser()
+
+
+LOGGING_TURNED_OFF = ('recent: logging of history is turned off. '
+                      'Run `recent --enable` to turn it back on')
 
 
 def turn_logging_on_or_off(enable):
@@ -368,7 +378,15 @@ def log_command(command, pid, sequence, return_value, pwd):
 
     if not session.empty:
         c = conn.cursor()
-        json_data = "json('{}')".format(json.dumps({'env': envvars_to_log()}))
+        env = envvars_to_log()
+        if env:
+            # json is only needed when env vars were captured.
+            import json
+            json_data = "json('{}')".format(json.dumps({'env': env}))
+        else:
+            # Nothing was captured. This is the text json.dumps({'env': {}}) gives, without
+            # importing json, which costs a few ms per prompt.
+            json_data = "json('{\"env\": {}}')"
         # We pass current time instead of using 'now' in sql to mock this value.
         c.execute(DB.INSERT_ROW.format(json_data), [
             int(time.time()), to_valid_unicode(command), pid, return_value,
@@ -434,6 +452,8 @@ def log_latency(entry_started_at, entry_logged, new_session):
     line = (f'{utc_timestamp(now)} log {total_ms:.1f} {entry_ms:.1f} '
             f'logged={int(entry_logged)} new_session={int(new_session)}\n')
     try:
+        # Only RECENT_LOG needs pathlib.
+        from pathlib import Path
         log_file = Path(log_file).expanduser()
         with open(log_file, 'a+') as f:
             f.seek(0)
@@ -455,6 +475,7 @@ def log_latency(entry_started_at, entry_logged, new_session):
 # Entry point to recent-import-bash-history command.
 def import_bash_history_entry_point(args_for_test=None):
     import argparse
+    from pathlib import Path
     description = ('recent-import-bash-history imports bash_history into ~/.recent.db. '
                    'Run `recent -h` for info about recent command.')
     parser = argparse.ArgumentParser(description=description)
@@ -477,6 +498,7 @@ def import_bash_history_entry_point(args_for_test=None):
 
 
 def import_bash_history():
+    from pathlib import Path
     # Construct history from bash_history.
     # Example bash_history. The history has 3 entries. First entry has no timestamp attached to it.
     # The next 2 entries have timestamp attached to them. The last entry has some unknown comment
@@ -575,6 +597,7 @@ def query_builder(args, failure_exit_func):
             filters.append('command like ?')
             parameters.append('%' + args.pattern + '%')
     if args.w:
+        from pathlib import Path
         filters.append('pwd = ?')
         parameters.append(str(Path(args.w).expanduser().absolute()))
     if args.d:
@@ -830,12 +853,14 @@ LATEST_VERSION_URL = 'https://pypi.org/pypi/recent2/json'
 
 
 def version_check_state_path():
+    from pathlib import Path
     return Path(os.environ.get('RECENT_VERSION_CHECK_FILE', '~/.recent_version_check')).expanduser()
 
 
 def read_version_check_state():
     """Returns the saved state of the version check, e.g {"last_checked": 1604323477,
     "latest": "1.1.0", "notified": true}. Returns {} if there is no usable state."""
+    import json
     try:
         state = json.loads(version_check_state_path().read_text())
     except (OSError, ValueError):
@@ -844,6 +869,7 @@ def read_version_check_state():
 
 
 def write_version_check_state(state):
+    import json
     try:
         version_check_state_path().write_text(json.dumps(state))
     except OSError:
@@ -882,6 +908,7 @@ def installed_version():
 
 def fetch_latest_version():
     """Returns the latest version of recent2 on PyPI."""
+    import json
     import urllib.request
     with urllib.request.urlopen(LATEST_VERSION_URL, timeout=VERSION_CHECK_TIMEOUT_SECS) as response:
         return json.loads(response.read().decode('utf-8'))['info']['version']
