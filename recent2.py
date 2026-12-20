@@ -6,7 +6,6 @@ import time
 # See log_latency.
 LOAD_STARTED_AT = time.perf_counter()
 
-import argparse
 import hashlib
 import json
 import os
@@ -313,12 +312,23 @@ def turn_logging_on_or_off(enable):
         print(Term.WARNING + LOGGING_TURNED_OFF + Term.ENDC)
 
 
-# Entry point to recent-log command.
-def log(args_for_test=None):
-    if logging_disabled():
-        # Logging is turned off with recent --disable or RECENT_DISABLE. Do nothing. This
-        # runs for every prompt, so do not do anything slow before this check.
-        return
+# Returns (return_value, command, pid): the arguments of log-recent.
+def parse_log_args(argv):
+    """Returns (return_value, command, pid) from the arguments of log-recent."""
+    # bash calls log-recent for every prompt as
+    #   log-recent -r $? -c "$(HISTTIMEFORMAT= history 1)" -p $$
+    # Building an argparse parser takes about 17 ms on python 3.14, because it imports
+    # shutil, dataclasses, inspect and more. That is about half of what log-recent does. So
+    # the arguments are read directly when they have exactly this shape.
+    if len(argv) == 6 and argv[0] == '-r' and argv[2] == '-c' and argv[4] == '-p':
+        try:
+            return int(argv[1]), argv[3], int(argv[5])
+        except ValueError:
+            # e.g -r is not a number. argparse reports the error below.
+            pass
+    # Anything else, e.g --help, the arguments in a different order, or a value that is not
+    # an integer, is left to argparse.
+    import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('-r',
                         '--return_value',
@@ -327,10 +337,20 @@ def log(args_for_test=None):
                         type=int)
     parser.add_argument('-c', '--command', help='Set to $(HISTTIMEFORMAT= history 1)', default='')
     parser.add_argument('-p', '--pid', help='Shell pid. Set to $$', default=0, type=int)
-    args = parser.parse_args(args_for_test)
+    args = parser.parse_args(argv)
+    return args.return_value, args.command, args.pid
 
-    sequence, command = parse_history(args.command)
-    pid, return_value = args.pid, args.return_value
+
+# Entry point to recent-log command.
+def log(args_for_test=None):
+    if logging_disabled():
+        # Logging is turned off with recent --disable or RECENT_DISABLE. Do nothing. This
+        # runs for every prompt, so do not do anything slow before this check.
+        return
+    return_value, history_line, pid = parse_log_args(
+        args_for_test if args_for_test is not None else sys.argv[1:])
+
+    sequence, command = parse_history(history_line)
     pwd = os.getenv('PWD', '')
 
     if not sequence or not command:
@@ -434,6 +454,7 @@ def log_latency(entry_started_at, entry_logged, new_session):
 # Imports bash_history into RECENT_DB
 # Entry point to recent-import-bash-history command.
 def import_bash_history_entry_point(args_for_test=None):
+    import argparse
     description = ('recent-import-bash-history imports bash_history into ~/.recent.db. '
                    'Run `recent -h` for info about recent command.')
     parser = argparse.ArgumentParser(description=description)
@@ -590,6 +611,9 @@ def regexp(expr, item):
 
 
 def make_arg_parser_for_recent():
+    # argparse is not imported when recent2 loads. log-recent, which runs for every prompt,
+    # does not need it for the arguments bash passes. See parse_log_args.
+    import argparse
     project_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2' + Term.ENDC
     discussions_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2/discussions' + Term.ENDC
     description = ('recent is a convenient way to query bash history. '

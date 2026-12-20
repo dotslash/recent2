@@ -608,6 +608,23 @@ class LogCommandTest(TestBase):
         self.assertEqual(recent2.parse_history(" 12  " + cmd), (12, cmd))
         self.assertEqual(recent2.parse_history("no_number " + cmd), (None, None))
 
+    def test_parse_log_args(self):
+        # bash calls log-recent as `log-recent -r $? -c "..." -p $$` for every prompt.
+        prompt_args = ["-r", "127", "-c", " 5 ls -l", "-p", "4556"]
+        # argparse takes about 17 ms to build on python 3.14. The arguments of a prompt are
+        # read without it.
+        with mock.patch.dict(sys.modules, {"argparse": None}):  # importing argparse would fail
+            self.assertEqual(recent2.parse_log_args(prompt_args), (127, " 5 ls -l", 4556))
+
+        # Anything else is left to argparse: another order, missing arguments, --help.
+        self.assertEqual(recent2.parse_log_args(["-p", "5", "-r", "0", "-c", "cmd"]), (0, "cmd", 5))
+        self.assertEqual(recent2.parse_log_args([]), (0, "", 0))
+        with mock.patch("sys.stderr", new=io.StringIO()) as fake_err:
+            with self.assertRaises(SystemExit) as cm:
+                recent2.parse_log_args(["-r", "not a number", "-c", "cmd", "-p", "5"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("invalid int value", fake_err.getvalue())
+
 
 class ImportBashHistory(TestBase):
     def setUp(self) -> None:
