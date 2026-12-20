@@ -476,9 +476,12 @@ def regexp(expr, item):
 
 
 def make_arg_parser_for_recent():
+    project_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2' + Term.ENDC
+    discussions_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2/discussions' + Term.ENDC
     description = ('recent is a convenient way to query bash history. '
-                   'Visit {} for more examples or to ask questions or to report issues'
-                   ).format(Term.UNDERLINE + 'https://github.com/dotslash/recent2' + Term.ENDC)
+                   'Visit {} for more examples or to report issues. '
+                   'Ask questions or start a discussion at {}').format(
+                       project_url, discussions_url)
     epilog = 'To import bash history into recent db run {}'.format(Term.UNDERLINE +
                                                                    'recent-import-bash-history' +
                                                                    Term.ENDC)

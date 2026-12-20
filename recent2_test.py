@@ -416,6 +416,13 @@ class RecentTest(TestBase):
                 cmd2_found = True
         self.assertTrue(cmd1_found and cmd2_found)
 
+    def test_help_links_to_discussions(self):
+        # https://github.com/dotslash/recent2/issues/56
+        description = self._arg_parser.description
+        self.assertIn('https://github.com/dotslash/recent2/discussions' + recent2.Term.ENDC,
+                      description)
+        self.assertIn('https://github.com/dotslash/recent2' + recent2.Term.ENDC, description)
+
     def test_recent_custom_prompt(self):
         # If you set RECENT_CUSTOM_PROMPT, PROMPT_COMMAND check will be skipped.
         os.environ['RECENT_CUSTOM_PROMPT'] = 'something'
