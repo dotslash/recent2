@@ -358,6 +358,51 @@ class RecentTest(TestBase):
         self.check_without_ts(self.query("--env RECENT_CAPTURE:implicit2"),
                               ["capture_set2", "capture_set2 again"])
 
+    def test_log_invalid_unicode(self):
+        # https://github.com/dotslash/recent2/issues/27
+        # Bash hands over invalid utf-8 bytes as lone surrogates (e.g a truncated multibyte
+        # char after an ssh connection drops). sqlite cannot store those.
+        recent2.log_command(command='ls \udc9d',
+                            pid=self._shell_pid,
+                            sequence=1,
+                            return_value=127,
+                            pwd='/tmp/\udc9d')
+        rows = self._keep_alive_conn.execute("select command, pwd from commands").fetchall()
+        self.assertEqual(rows, [('ls \ufffd', '/tmp/\ufffd')])
+
+        # Valid unicode is stored as-is.
+        valid_unicode_cmd = 'ls \N{LATIN SMALL LETTER A WITH RING ABOVE} \N{SNOWMAN}'
+        recent2.log_command(command=valid_unicode_cmd,
+                            pid=self._shell_pid,
+                            sequence=2,
+                            return_value=0,
+                            pwd='/tmp')
+        self.assertEqual(recent2.to_valid_unicode(valid_unicode_cmd), valid_unicode_cmd)
+        rows = self._keep_alive_conn.execute("select command from commands").fetchall()
+        self.assertEqual(rows, [('ls \ufffd', ), (valid_unicode_cmd, )])
+
+    def test_log_env_invalid_unicode(self):
+        # A captured env var with invalid utf-8 used to be stored as-is and then poison
+        # every later --env query with "Could not decode to UTF-8".
+        os.environ['RECENT_BAD'] = 'bad \udc9d'
+        self.logCmd("cmd_with_bad_env")
+        del os.environ['RECENT_BAD']
+        self.logCmd("cmd_without_bad_env")
+        self.check_without_ts(self.query("--env RECENT_BAD"), ["cmd_with_bad_env"])
+        self.check_without_ts(self.query(""), ["cmd_with_bad_env", "cmd_without_bad_env"])
+
+    def test_output_chars_terminal_cannot_display(self):
+        # A latin-1 terminal cannot display an emoji. Print a replacement char instead of
+        # crashing with UnicodeEncodeError.
+        self.logCmd("ls \N{SNOWMAN}")
+        buf = io.BytesIO()
+        fake_out = io.TextIOWrapper(buf, encoding='latin-1')
+        args = self._arg_parser.parse_args(["--hide_time"])
+        with mock.patch('sys.stdout', new=fake_out):
+            recent2.handle_recent_command(args, self._arg_parser.exit)
+        fake_out.flush()
+        self.assertEqual(buf.getvalue().decode('latin-1'), "ls ?\n")
+
     @tests_option("debug")
     def tests_debug_does_not_throw_error(self):
         self.logCmd("cmd1")

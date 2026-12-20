@@ -244,6 +244,17 @@ def build_schema(conn):
         migrate(0, conn)
 
 
+# Bash hands over the command line and the environment as raw bytes. Python decodes them
+# with surrogateescape, so invalid utf-8 (like a truncated multibyte char after an ssh
+# connection drops) arrives here as lone surrogates (e.g '\udc9d'). sqlite cannot store those.
+# Convert them to valid unicode before storing.
+# https://github.com/dotslash/recent2/issues/27
+def to_valid_unicode(text):
+    # Encoding maps the lone surrogates back to the original bytes. Decoding then replaces
+    # the bytes that are not valid utf-8 with the unicode replacement char.
+    return text.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+
+
 def envvars_to_log():
     envvar_whitelist = {k.strip() for k in os.getenv('RECENT_ENV_VARS', '').split(',') if k.strip()}
 
@@ -258,7 +269,11 @@ def envvars_to_log():
                 return True
         return False
 
-    return {k: v for k, v in os.environ.items() if is_var_interesting(k)}
+    return {
+        to_valid_unicode(k): to_valid_unicode(v)
+        for k, v in os.environ.items()
+        if is_var_interesting(k)
+    }  # yapf: disable
 
 
 # Entry point to recent-log command.
@@ -293,8 +308,10 @@ def log_command(command, pid, sequence, return_value, pwd):
         c = conn.cursor()
         json_data = "json('{}')".format(json.dumps({'env': envvars_to_log()}))
         # We pass current time instead of using 'now' in sql to mock this value.
-        c.execute(DB.INSERT_ROW.format(json_data),
-                  [int(time.time()), command, pid, return_value, pwd, session.id])
+        c.execute(DB.INSERT_ROW.format(json_data), [
+            int(time.time()), to_valid_unicode(command), pid, return_value,
+            to_valid_unicode(pwd), session.id
+        ])  # yapf: disable
 
     conn.commit()
     conn.close()
@@ -560,7 +577,16 @@ def pad(raw_text, print_text):
     return print_text + (' ' * to_pad)
 
 
+# A stored command can contain chars the terminal cannot display (e.g an emoji on a
+# latin-1 terminal). Print a replacement char for them instead of crashing with
+# UnicodeEncodeError. https://github.com/dotslash/recent2/issues/27
+def make_output_tolerant():
+    if hasattr(sys.stdout, 'reconfigure'):  # Only python 3.7+ has reconfigure.
+        sys.stdout.reconfigure(errors='replace')
+
+
 def handle_recent_command(args, failure_exit_func):
+    make_output_tolerant()
     check_prompt(args.debug)  # Fail the command if PROMPT_COMMAND is not set
     conn = create_connection()
     # Install REGEXP sqlite UDF.
