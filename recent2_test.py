@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 import io
 import os
+import re
+import sys
 import time
 import unittest
 import unittest.mock as mock
@@ -40,6 +42,13 @@ class TestBase(unittest.TestCase):
         IN_MEM_DB = 'file::memory:?cache=shared'
         os.environ['RECENT_DB'] = IN_MEM_DB
         os.environ['PROMPT_COMMAND'] = recent2.EXPECTED_PROMPT
+        # Tests that need the latency log set RECENT_LOG themselves.
+        os.environ.pop('RECENT_LOG', None)
+        # Queries save the version check state in their own file.
+        os.environ['RECENT_VERSION_CHECK_FILE'] = "/tmp/{}".format(uuid.uuid1())
+        # Tests that turn logging off use their own marker file.
+        os.environ['RECENT_DISABLE_FILE'] = "/tmp/{}".format(uuid.uuid1())
+        os.environ.pop('RECENT_DISABLE', None)
 
         self._arg_parser = recent2.make_arg_parser_for_recent()
         self._shell_pid = int(time.time())
@@ -358,6 +367,97 @@ class RecentTest(TestBase):
         self.check_without_ts(self.query("--env RECENT_CAPTURE:implicit2"),
                               ["capture_set2", "capture_set2 again"])
 
+    def test_log_invalid_unicode(self):
+        # https://github.com/dotslash/recent2/issues/27
+        # Bash hands over invalid utf-8 bytes as lone surrogates (e.g a truncated multibyte
+        # char after an ssh connection drops). sqlite cannot store those.
+        recent2.log_command(command='ls \udc9d',
+                            pid=self._shell_pid,
+                            sequence=1,
+                            return_value=127,
+                            pwd='/tmp/\udc9d')
+        rows = self._keep_alive_conn.execute("select command, pwd from commands").fetchall()
+        self.assertEqual(rows, [('ls \ufffd', '/tmp/\ufffd')])
+
+        # Valid unicode is stored as-is.
+        valid_unicode_cmd = 'ls \N{LATIN SMALL LETTER A WITH RING ABOVE} \N{SNOWMAN}'
+        recent2.log_command(command=valid_unicode_cmd,
+                            pid=self._shell_pid,
+                            sequence=2,
+                            return_value=0,
+                            pwd='/tmp')
+        self.assertEqual(recent2.to_valid_unicode(valid_unicode_cmd), valid_unicode_cmd)
+        rows = self._keep_alive_conn.execute("select command from commands").fetchall()
+        self.assertEqual(rows, [('ls \ufffd', ), (valid_unicode_cmd, )])
+
+    def test_latency_log(self):
+        # https://github.com/dotslash/recent2/issues/54
+        log_file = Path("/tmp/{}".format(uuid.uuid1()))
+        # The latency log is off unless RECENT_LOG is set.
+        self.logCmd("not recorded in the latency log")
+        self.assertFalse(log_file.exists())
+
+        os.environ['RECENT_LOG'] = str(log_file)
+        try:
+            # log-recent runs for the first prompt of a new shell before the user runs any
+            # command in it. No entry is logged then and the line says new_session=1.
+            self.logCmd("first prompt of a new shell", shell_pid=12345)
+            self.logCmd("a command", shell_pid=12345)
+            lines = log_file.read_text().splitlines()
+            # The times are not deterministic. Check the rest of each line.
+            line_re = (r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ '
+                       r'log \d+\.\d \d+\.\d (logged=\d new_session=\d)')
+            self.assertEqual([re.fullmatch(line_re, line)[1] for line in lines],
+                             ["logged=0 new_session=1", "logged=1 new_session=0"])
+        finally:
+            del os.environ['RECENT_LOG']
+
+    def test_latency_log_retention(self):
+        log_file = Path("/tmp/{}".format(uuid.uuid1()))
+        os.environ['RECENT_LOG'] = str(log_file)
+        try:
+            now = time.time()
+            recent = '{} log 1.0 1.0 logged=1 new_session=0'.format(recent2.utc_timestamp(now))
+            # The first entry is older than the retention. It and the corrupt line are dropped
+            # the next time a line is logged.
+            old = '2020-01-01T00:00:00Z log 1.0 1.0 logged=1 new_session=0'
+            log_file.write_text('\n'.join([old, 'corrupt line', recent]) + '\n')
+            self.logCmd("cmd1")
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(lines[:-1], [recent])
+
+            # A log bigger than LOG_MAX_BYTES is trimmed down to its newest entries.
+            log_file.write_text('\n'.join([recent] * 10) + '\n')
+            with mock.patch.object(recent2, 'LOG_MAX_BYTES', 200):
+                self.logCmd("cmd2")
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(lines[0], recent)
+            self.assertTrue(1 < len(lines) <= 5, lines)
+        finally:
+            del os.environ['RECENT_LOG']
+
+    def test_log_env_invalid_unicode(self):
+        # A captured env var with invalid utf-8 used to be stored as-is and then poison
+        # every later --env query with "Could not decode to UTF-8".
+        os.environ['RECENT_BAD'] = 'bad \udc9d'
+        self.logCmd("cmd_with_bad_env")
+        del os.environ['RECENT_BAD']
+        self.logCmd("cmd_without_bad_env")
+        self.check_without_ts(self.query("--env RECENT_BAD"), ["cmd_with_bad_env"])
+        self.check_without_ts(self.query(""), ["cmd_with_bad_env", "cmd_without_bad_env"])
+
+    def test_output_chars_terminal_cannot_display(self):
+        # A latin-1 terminal cannot display an emoji. Print a replacement char instead of
+        # crashing with UnicodeEncodeError.
+        self.logCmd("ls \N{SNOWMAN}")
+        buf = io.BytesIO()
+        fake_out = io.TextIOWrapper(buf, encoding='latin-1')
+        args = self._arg_parser.parse_args(["--hide_time"])
+        with mock.patch('sys.stdout', new=fake_out):
+            recent2.handle_recent_command(args, self._arg_parser.exit)
+        fake_out.flush()
+        self.assertEqual(buf.getvalue().decode('latin-1'), "ls ?\n")
+
     @tests_option("debug")
     def tests_debug_does_not_throw_error(self):
         self.logCmd("cmd1")
@@ -370,6 +470,60 @@ class RecentTest(TestBase):
             elif "cmd2" in r:
                 cmd2_found = True
         self.assertTrue(cmd1_found and cmd2_found)
+
+    def logViaEntryPoint(self, cmd):
+        """Logs cmd the way log-recent does when bash calls it."""
+        self._sequence += 1
+        command = "{} {}".format(self._sequence, cmd)
+        recent2.log(["-r", "0", "-c", command, "-p", str(self._shell_pid)])
+
+    @tests_option("disable")
+    @tests_option("enable")
+    def test_turn_logging_off_and_on(self):
+        # https://github.com/dotslash/recent2/issues/46
+        marker = Path(os.environ['RECENT_DISABLE_FILE'])
+        self.logCmd("logged before disabling")
+
+        # recent --disable turns logging off until recent --enable is run.
+        warning, endc = recent2.Term.WARNING, recent2.Term.ENDC
+        turned_off = ("recent: logging of history is turned off. "
+                      "Run `recent --enable` to turn it back on")
+        self.assertEqual(self.query("--disable"), [warning + turned_off + endc])
+        self.assertTrue(marker.exists())
+        # log-recent logs nothing now. It returns before parsing its arguments.
+        self.logViaEntryPoint("not logged")
+        recent2.log(["--not an option of log-recent"])
+        self.check_without_ts(self.query(""), ["logged before disabling"])
+        # recent says that logging is off, so that it does not look broken.
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            self.check_without_ts(self.query(""), ["logged before disabling"])
+        self.assertIn('logging of history is turned off', fake_err.getvalue())
+
+        # recent --enable turns logging back on.
+        self.assertEqual(self.query("--enable"),
+                         [recent2.Term.OKGREEN + "recent: logging of history is turned on" + endc])
+        self.assertFalse(marker.exists())
+        self.logCmd("logged after enabling")
+        self.check_without_ts(self.query(""), ["logged before disabling", "logged after enabling"])
+
+    def test_disable_logging_for_one_shell(self):
+        # RECENT_DISABLE turns logging off only for shells that have it set.
+        self.logCmd("logged before")
+        os.environ['RECENT_DISABLE'] = '1'
+        self.logViaEntryPoint("not logged")
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            self.check_without_ts(self.query(""), ["logged before"])
+        self.assertIn('RECENT_DISABLE is set', fake_err.getvalue())
+        del os.environ['RECENT_DISABLE']
+        self.logCmd("logged after")
+        self.check_without_ts(self.query(""), ["logged before", "logged after"])
+
+    def test_help_links_to_discussions(self):
+        # https://github.com/dotslash/recent2/issues/56
+        description = self._arg_parser.description
+        self.assertIn('https://github.com/dotslash/recent2/discussions' + recent2.Term.ENDC,
+                      description)
+        self.assertIn('https://github.com/dotslash/recent2' + recent2.Term.ENDC, description)
 
     def test_recent_custom_prompt(self):
         # If you set RECENT_CUSTOM_PROMPT, PROMPT_COMMAND check will be skipped.
@@ -520,6 +674,107 @@ class ImportBashHistory(TestBase):
         # Import marker exists => failure
         stdout = self.import_history(expect_failure=True)
         self.assertTrue('Bash history already imported' in stdout)
+
+
+class VersionCheckTest(unittest.TestCase):
+    # https://github.com/dotslash/recent2/issues/50
+    def setUp(self) -> None:
+        self.state_file = Path("/tmp/{}".format(uuid.uuid1()))
+        os.environ['RECENT_VERSION_CHECK_FILE'] = str(self.state_file)
+        os.environ.pop('RECENT_NO_VERSION_CHECK', None)
+
+    def check(self):
+        """Runs check_latest_version and returns what it printed to stderr."""
+        with mock.patch('sys.stderr', new=io.StringIO()) as fake_err:
+            recent2.check_latest_version()
+        return fake_err.getvalue().strip()
+
+    def state(self):
+        return recent2.read_version_check_state()
+
+    def test_no_check_for_a_new_install(self):
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            self.assertEqual(self.check(), '')
+            start.assert_not_called()
+        # The first check is due an interval after the install.
+        self.assertLess(time.time() - self.state()['last_checked'], 5)
+
+    def test_no_version_check_env_var(self):
+        os.environ['RECENT_NO_VERSION_CHECK'] = '1'
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            self.assertEqual(self.check(), '')
+            start.assert_not_called()
+        self.assertFalse(self.state_file.exists())
+
+    def test_check_runs_in_background_once_in_a_while(self):
+        interval = recent2.VERSION_CHECK_INTERVAL_DAYS * 24 * 60 * 60
+        with mock.patch('recent2.start_version_check_in_background') as start:
+            # The last check was a while ago, but not an interval ago.
+            recent2.write_version_check_state({'last_checked': time.time() - interval + 60})
+            self.check()
+            start.assert_not_called()
+
+            # An interval has passed since the last check.
+            recent2.write_version_check_state({'last_checked': time.time() - interval - 60})
+            self.assertEqual(self.check(), '')
+            start.assert_called_once()
+            # The check is not started again right away.
+            self.check()
+            start.assert_called_once()
+        self.assertLess(time.time() - self.state()['last_checked'], 5)
+
+    def test_background_process_is_detached(self):
+        with mock.patch('subprocess.Popen') as popen:
+            recent2.start_version_check_in_background()
+        popen.assert_called_once()
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][:2], [sys.executable, '-c'])
+        self.assertIn('recent2.update_latest_version()', args[0][2])
+        if os.name != 'nt':
+            # recent must not have to wait for the process, or the network.
+            self.assertTrue(kwargs['start_new_session'])
+
+    def test_suggests_upgrade_once(self):
+        recent2.write_version_check_state({'last_checked': time.time(), 'latest': '99.0.0'})
+        with mock.patch('recent2.installed_version', return_value='1.0.2') as installed:
+            self.assertIn('recent: version 99.0.0 is available', self.check())
+            self.assertTrue(self.state()['notified'])
+            # It is not suggested again until the next check finds a version.
+            self.assertEqual(self.check(), '')
+            installed.assert_called_once()
+
+    def test_no_suggestion_when_up_to_date(self):
+        # e.g the user upgraded after the check ran.
+        recent2.write_version_check_state({'last_checked': time.time(), 'latest': '1.0.2'})
+        with mock.patch('recent2.installed_version', return_value='1.0.2'):
+            self.assertEqual(self.check(), '')
+        self.assertTrue(self.state()['notified'])
+
+    def test_update_latest_version(self):
+        recent2.write_version_check_state({'last_checked': 5})
+        with mock.patch('recent2.fetch_latest_version', return_value='1.1.0'):
+            recent2.update_latest_version()
+        self.assertEqual(self.state(), {'last_checked': 5, 'latest': '1.1.0', 'notified': False})
+
+        # Network errors are ignored. The version is checked again later.
+        recent2.write_version_check_state({'last_checked': 5})
+        with mock.patch('recent2.fetch_latest_version', side_effect=OSError('no network')):
+            recent2.update_latest_version()
+        self.assertEqual(self.state(), {'last_checked': 5})
+
+    def test_is_newer_version(self):
+        self.assertTrue(recent2.is_newer_version('1.0.3', '1.0.2'))
+        self.assertTrue(recent2.is_newer_version('1.10.0', '1.9.9'))
+        self.assertFalse(recent2.is_newer_version('1.0.2', '1.0.2'))
+        self.assertFalse(recent2.is_newer_version('1.0.2', '1.0.3'))
+        # Versions that cannot be compared are not reported as newer.
+        self.assertFalse(recent2.is_newer_version('not a version', '1.0.2'))
+        self.assertFalse(recent2.is_newer_version(None, '1.0.2'))
+
+    def test_installed_version(self):
+        version = recent2.installed_version()
+        # recent2 may not be installed, e.g when the tests run from a checkout.
+        self.assertTrue(version is None or isinstance(version, str))
 
 
 if __name__ == '__main__':

@@ -114,6 +114,9 @@ recent -re git.*commit
   3. `recent git --status_num 1` or `recent git -stn 1` returns only the git commands that have exit status 1.
 - `recent git --return_self`. By default `recent` commands are not displayed in the output. Pass the `return_self` to change that.
 - `recent git -w ~/code`. This returns only the commands that were executed with `~/code` as current working directory.
+- Turn off logging of history with `recent --disable`, and turn it on again with `recent --enable`.
+  While logging is off `recent` tells you so, since new commands will not show up. To turn off
+  logging for one shell only, run `export RECENT_DISABLE=1` in that shell.
 - Filter the commands by execution date by doing `recent git -d 2019` or `recent git -d 2019-10` or `recent git -d 2019-10-04`
 - By default recent prints command timestamp and the command in the output. Use `recent git --hide_time` or `recent git -ht` to hide the command timestamp. This is useful when copy-pasting commands from output.
 - Copy paste errors into the shell can result in random junk coming up 
@@ -139,6 +142,37 @@ CREATE INDEX command_dt_ind on commands (command_dt);
 - option1: `recent -sql 'command like "%git%" and command not like "%commit%"'`
 - option2: You can directly play around with sqlite `sqlite3 ~/.recent.db "select * from commands limit 10"`
 
+### Track recent's latency
+
+Set `RECENT_LOG` to a file to record how long every `log-recent` run took.
+
+```sh
+export RECENT_LOG=~/.recent.log
+```
+
+One line is written per prompt, for example
+
+```
+2020-11-02T18:44:37Z log 66.4 8.1 logged=1 new_session=0
+```
+
+- The first number (66.4) is the total time of the run in milliseconds, starting from when
+  recent started loading. This is the latency recent adds to a prompt. The time python itself
+  takes to start is not included.
+- The second number (8.1) is the part of it spent storing the history entry. The rest is
+  startup time.
+- `new_session=1` marks the first run in a new shell. The total time of those lines is the
+  latency recent adds when you open a new shell.
+
+Entries older than 7 days are dropped, and the log is kept small. To see the numbers
+
+```sh
+# Average latency added when opening a new shell
+awk '/new_session=1/ {s+=$3; n++} END {if (n) print s/n " ms over " n " shells"}' ~/.recent.log
+# Average time to log a history entry
+awk '/logged=1/ {s+=$4; n++} END {if (n) print s/n " ms over " n " entries"}' ~/.recent.log
+```
+
 ### FAQs
 
 **Q**: Can I have a custom location to store my history sqlite file?   
@@ -147,6 +181,11 @@ CREATE INDEX command_dt_ind on commands (command_dt);
 **Q**: I want to have a custom PROMPT_COMMAND that calls log-recent using my own logic. How do I do that?  
 **A**: This is basically https://github.com/dotslash/recent2/issues/32. Set RECENT_CUSTOM_PROMPT environment variable 
        to a non empty value.
+
+**Q**: `recent` suggests me to upgrade. Can I turn this off?   
+**A**: Once in a while `recent` checks PyPI for a newer version and suggests to upgrade. The check runs
+       in the background, `recent` never waits for the network. Set the RECENT_NO_VERSION_CHECK environment
+       variable to a non empty value to turn it off.
 
 ## Dev installation instructions
 

@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+import time
+
+# Wall clock time when recent2 started loading. This is kept above the other imports so that
+# it includes the time to import them. It is used to measure how long operations take.
+# See log_latency.
+LOAD_STARTED_AT = time.perf_counter()
+
 import argparse
 import hashlib
 import json
@@ -7,10 +14,7 @@ import re
 import socket
 import sqlite3
 import sys
-import time
 from pathlib import Path
-
-from tabulate import tabulate
 
 
 class Term:
@@ -157,6 +161,9 @@ class Session:
     def __init__(self, pid, sequence):
         self.sequence = sequence
         self.empty = False
+        # True if log-recent has not seen this session before, i.e this is the first prompt of
+        # a new shell.
+        self.is_new = False
         self.id = Session.session_id_string(pid)
 
     def update(self, conn):
@@ -167,6 +174,7 @@ class Session:
             user = os.getenv('USER', '')
             c.execute(DB.INSERT_SESSION, [term, hostname, user, self.sequence, self.id])
             self.empty = True
+            self.is_new = True
         except sqlite3.IntegrityError:
             # Carriage returns need to be ignored
             expected_sequence = c.execute(DB.GET_SESSION_SEQUENCE, [self.id]).fetchone()[0]
@@ -244,6 +252,17 @@ def build_schema(conn):
         migrate(0, conn)
 
 
+# Bash hands over the command line and the environment as raw bytes. Python decodes them
+# with surrogateescape, so invalid utf-8 (like a truncated multibyte char after an ssh
+# connection drops) arrives here as lone surrogates (e.g '\udc9d'). sqlite cannot store those.
+# Convert them to valid unicode before storing.
+# https://github.com/dotslash/recent2/issues/27
+def to_valid_unicode(text):
+    # Encoding maps the lone surrogates back to the original bytes. Decoding then replaces
+    # the bytes that are not valid utf-8 with the unicode replacement char.
+    return text.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+
+
 def envvars_to_log():
     envvar_whitelist = {k.strip() for k in os.getenv('RECENT_ENV_VARS', '').split(',') if k.strip()}
 
@@ -258,11 +277,48 @@ def envvars_to_log():
                 return True
         return False
 
-    return {k: v for k, v in os.environ.items() if is_var_interesting(k)}
+    return {
+        to_valid_unicode(k): to_valid_unicode(v)
+        for k, v in os.environ.items()
+        if is_var_interesting(k)
+    }  # yapf: disable
+
+
+def logging_disabled_marker():
+    """recent --disable creates this file to turn logging off. recent --enable removes it."""
+    return Path(os.environ.get('RECENT_DISABLE_FILE', '~/.recent_disabled')).expanduser()
+
+
+LOGGING_TURNED_OFF = ('recent: logging of history is turned off. '
+                      'Run `recent --enable` to turn it back on')
+
+
+def logging_disabled():
+    """Returns True if logging of history is turned off with recent --disable, or with the
+    RECENT_DISABLE environment variable. https://github.com/dotslash/recent2/issues/46"""
+    return bool(os.environ.get('RECENT_DISABLE')) or logging_disabled_marker().exists()
+
+
+def turn_logging_on_or_off(enable):
+    """Turns logging of history on or off. See recent --disable and recent --enable."""
+    marker = logging_disabled_marker()
+    if enable:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        print(Term.OKGREEN + 'recent: logging of history is turned on' + Term.ENDC)
+    else:
+        marker.touch()
+        print(Term.WARNING + LOGGING_TURNED_OFF + Term.ENDC)
 
 
 # Entry point to recent-log command.
 def log(args_for_test=None):
+    if logging_disabled():
+        # Logging is turned off with recent --disable or RECENT_DISABLE. Do nothing. This
+        # runs for every prompt, so do not do anything slow before this check.
+        return
     parser = argparse.ArgumentParser()
     parser.add_argument('-r',
                         '--return_value',
@@ -285,6 +341,7 @@ def log(args_for_test=None):
 
 
 def log_command(command, pid, sequence, return_value, pwd):
+    entry_started_at = time.perf_counter()
     conn = create_connection()
     session = Session(pid, sequence)
     session.update(conn)
@@ -293,11 +350,85 @@ def log_command(command, pid, sequence, return_value, pwd):
         c = conn.cursor()
         json_data = "json('{}')".format(json.dumps({'env': envvars_to_log()}))
         # We pass current time instead of using 'now' in sql to mock this value.
-        c.execute(DB.INSERT_ROW.format(json_data),
-                  [int(time.time()), command, pid, return_value, pwd, session.id])
+        c.execute(DB.INSERT_ROW.format(json_data), [
+            int(time.time()), to_valid_unicode(command), pid, return_value,
+            to_valid_unicode(pwd), session.id
+        ])  # yapf: disable
 
     conn.commit()
     conn.close()
+    log_latency(entry_started_at, not session.empty, session.is_new)
+
+
+# Latency logs (https://github.com/dotslash/recent2/issues/54). Set RECENT_LOG to a file to
+# record how long every log-recent run took. One line is written per run, e.g
+#   2020-11-02T18:44:37Z log 66.4 8.1 logged=1 new_session=0
+# - total_ms (66.4 above) is the wall time of the run, starting from when recent2 started
+#   loading. The time python itself takes to start is not included. entry_ms (8.1) is the
+#   part of it spent storing the history entry. The rest is startup.
+# - A new shell runs log-recent for its first prompt, before the user runs any command in it.
+#   Those lines have new_session=1. total_ms of those lines is the latency recent adds when
+#   opening a new shell.
+# Old entries are dropped so that the log does not keep growing.
+LOG_RETENTION_DAYS = 7
+LOG_MAX_BYTES = 1024 * 1024
+# A line starts with a utc timestamp like 2020-11-02T18:44:37Z
+LOG_LINE_START = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')
+
+
+def utc_timestamp(epoch_secs):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch_secs))
+
+
+def prune_latency_log(path, cutoff):
+    """Drops the entries written before cutoff (a utc timestamp). If the log is still larger
+    than LOG_MAX_BYTES, keeps only its newest entries."""
+    with open(path) as f:
+        lines = f.readlines()
+    kept = []
+    size = 0
+    # Entries are in chronological order. Walk back from the newest one until an entry is too
+    # old, or the log is small enough.
+    for line in reversed(lines):
+        if size > LOG_MAX_BYTES / 2:
+            break
+        if not LOG_LINE_START.match(line):
+            continue  # Drop corrupt lines.
+        if line[:20] < cutoff:
+            break
+        kept.append(line)
+        size += len(line)
+    with open(path, 'w') as f:
+        f.writelines(reversed(kept))
+
+
+def log_latency(entry_started_at, entry_logged, new_session):
+    """Appends how long this log-recent run took to the file set in RECENT_LOG. Does nothing if
+    RECENT_LOG is not set."""
+    log_file = os.getenv('RECENT_LOG')
+    if not log_file:
+        return
+    now = time.time()
+    total_ms = (time.perf_counter() - LOAD_STARTED_AT) * 1000
+    entry_ms = (time.perf_counter() - entry_started_at) * 1000
+    line = (f'{utc_timestamp(now)} log {total_ms:.1f} {entry_ms:.1f} '
+            f'logged={int(entry_logged)} new_session={int(new_session)}\n')
+    try:
+        log_file = Path(log_file).expanduser()
+        with open(log_file, 'a+') as f:
+            f.seek(0)
+            first_line = f.readline()
+            # Timestamps are utc and have a fixed width, so they can be compared as strings.
+            cutoff = utc_timestamp(now - LOG_RETENTION_DAYS * 24 * 60 * 60)
+            is_valid = LOG_LINE_START.match(first_line) is not None
+            too_old = bool(first_line) and (not is_valid or first_line[:20] < cutoff)
+            too_big = os.fstat(f.fileno()).st_size > LOG_MAX_BYTES
+            if too_old or too_big:
+                prune_latency_log(log_file, cutoff)
+            f.write(line)
+    except OSError:
+        # A problem with the latency log must never stop recent from logging a command.
+        pass
 
 
 # Imports bash_history into RECENT_DB
@@ -459,9 +590,12 @@ def regexp(expr, item):
 
 
 def make_arg_parser_for_recent():
+    project_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2' + Term.ENDC
+    discussions_url = Term.UNDERLINE + 'https://github.com/dotslash/recent2/discussions' + Term.ENDC
     description = ('recent is a convenient way to query bash history. '
-                   'Visit {} for more examples or to ask questions or to report issues'
-                   ).format(Term.UNDERLINE + 'https://github.com/dotslash/recent2' + Term.ENDC)
+                   'Visit {} for more examples or to report issues. '
+                   'Ask questions or start a discussion at {}').format(
+                       project_url, discussions_url)
     epilog = 'To import bash history into recent db run {}'.format(Term.UNDERLINE +
                                                                    'recent-import-bash-history' +
                                                                    Term.ENDC)
@@ -509,6 +643,13 @@ def make_arg_parser_for_recent():
                         metavar='key[:val]',
                         default=[])
     parser.add_argument('--dedup', action='store_true', help=('ok'))
+
+    # Turn logging of history off and on. See logging_disabled.
+    on_or_off = parser.add_mutually_exclusive_group()
+    on_or_off.add_argument('--disable',
+                           action='store_true',
+                           help='Turn off logging of history until recent --enable is run')
+    on_or_off.add_argument('--enable', action='store_true', help='Turn logging of history back on')
 
     # CONTROL OUTPUT FORMAT
     # Hide time. This makes copy-pasting simpler.
@@ -560,8 +701,29 @@ def pad(raw_text, print_text):
     return print_text + (' ' * to_pad)
 
 
+# A stored command can contain chars the terminal cannot display (e.g an emoji on a
+# latin-1 terminal). Print a replacement char for them instead of crashing with
+# UnicodeEncodeError. https://github.com/dotslash/recent2/issues/27
+def make_output_tolerant():
+    if hasattr(sys.stdout, 'reconfigure'):  # Only python 3.7+ has reconfigure.
+        sys.stdout.reconfigure(errors='replace')
+
+
 def handle_recent_command(args, failure_exit_func):
+    make_output_tolerant()
+    if args.disable or args.enable:
+        # Nothing else to do. Do not check the prompt or the database for this.
+        turn_logging_on_or_off(args.enable)
+        return
     check_prompt(args.debug)  # Fail the command if PROMPT_COMMAND is not set
+    if logging_disabled():
+        # Tell the user why new commands do not show up. stderr, so that the output of recent
+        # can still be copied and piped.
+        if os.environ.get('RECENT_DISABLE'):
+            message = 'recent: RECENT_DISABLE is set, so history is not logged'
+        else:
+            message = LOGGING_TURNED_OFF
+        print(Term.WARNING + message + Term.ENDC, file=sys.stderr)
     conn = create_connection()
     # Install REGEXP sqlite UDF.
     conn.create_function("REGEXP", 2, regexp)
@@ -610,6 +772,9 @@ def handle_recent_command(args, failure_exit_func):
                     print(f'{padded_cmd} # rtime@ {Term.YELLOW}{cmd_time}{Term.ENDC}')
     if args.detail:
         if 'json_data' not in columns_to_print:
+            # tabulate is only needed here, so it is not imported at startup. log-recent, which
+            # runs for every prompt, does not need it at all.
+            from tabulate import tabulate
             print(tabulate(detail_results, headers="keys"))
         else:
             for res in detail_results:
@@ -628,6 +793,142 @@ def handle_recent_command(args, failure_exit_func):
         print("To replicate(ish) this output run the following sqlite command")
         print("""sqlite3 ~/.recent.db "{}" """.format('; '.join(queries_executed)))
     conn.close()
+    check_latest_version()
+
+
+# Version check (https://github.com/dotslash/recent2/issues/50). recent checks PyPI for a newer
+# version once in a while and suggests to upgrade. The check needs the network, so it runs in a
+# detached background process and recent never waits for it. The result is saved in a small
+# file and suggested the next time recent runs. Set RECENT_NO_VERSION_CHECK to turn this off.
+VERSION_CHECK_INTERVAL_DAYS = 7
+VERSION_CHECK_TIMEOUT_SECS = 5
+LATEST_VERSION_URL = 'https://pypi.org/pypi/recent2/json'
+
+
+def version_check_state_path():
+    return Path(os.environ.get('RECENT_VERSION_CHECK_FILE', '~/.recent_version_check')).expanduser()
+
+
+def read_version_check_state():
+    """Returns the saved state of the version check, e.g {"last_checked": 1604323477,
+    "latest": "1.1.0", "notified": true}. Returns {} if there is no usable state."""
+    try:
+        state = json.loads(version_check_state_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def write_version_check_state(state):
+    try:
+        version_check_state_path().write_text(json.dumps(state))
+    except OSError:
+        # e.g a read only home. Not saving the state is not a problem. The version will be
+        # checked again later.
+        pass
+
+
+def is_newer_version(version, other_version):
+    """Returns True if a version like 1.10.0 is newer than other_version like 1.9.9."""
+    def numbers(v):
+        try:
+            return tuple(int(part) for part in v.split('.'))
+        except (AttributeError, ValueError):
+            return None
+
+    version, other_version = numbers(version), numbers(other_version)
+    return version is not None and other_version is not None and version > other_version
+
+
+def installed_version():
+    """Returns the version of recent2 that is installed, or None if it cannot be found."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # python < 3.8
+        try:
+            import pkg_resources
+            return pkg_resources.get_distribution('recent2').version
+        except Exception:
+            return None
+    try:
+        return version('recent2')
+    except PackageNotFoundError:
+        return None
+
+
+def fetch_latest_version():
+    """Returns the latest version of recent2 on PyPI."""
+    import urllib.request
+    with urllib.request.urlopen(LATEST_VERSION_URL, timeout=VERSION_CHECK_TIMEOUT_SECS) as response:
+        return json.loads(response.read().decode('utf-8'))['info']['version']
+
+
+def update_latest_version():
+    """Checks PyPI for the latest version and saves it. This runs in the background process
+    started by check_latest_version."""
+    try:
+        latest = fetch_latest_version()
+    except (OSError, ValueError, KeyError):
+        # e.g there is no network, or PyPI did not answer properly. The version will be
+        # checked again later.
+        return
+    state = read_version_check_state()
+    state.setdefault('last_checked', time.time())
+    state['latest'] = latest
+    state['notified'] = False
+    write_version_check_state(state)
+
+
+def start_version_check_in_background():
+    """Starts a process that checks PyPI for the latest version. The process is detached, so
+    recent does not wait for the network."""
+    if not sys.executable:
+        return
+    import subprocess
+    try:
+        options = {'start_new_session': True}
+        if os.name == 'nt':
+            options = {
+                'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            }
+        subprocess.Popen([sys.executable, '-c', 'import recent2; recent2.update_latest_version()'],
+                         stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         **options)
+    except OSError:
+        # e.g python cannot be started. The version will be checked again later.
+        pass
+
+
+def check_latest_version():
+    """Suggests upgrading if a newer version of recent was found. If the last check was a
+    while ago, starts a background check for a newer version."""
+    if os.environ.get('RECENT_NO_VERSION_CHECK'):
+        return
+    now = time.time()
+    state = read_version_check_state()
+    if not state:
+        # recent was installed, or the state was lost, recently. There is no need to check yet.
+        write_version_check_state({'last_checked': now})
+        return
+    if state.get('latest') and not state.get('notified'):
+        # The background check found a version. Suggest it only once, and only if it is newer
+        # than the installed one. e.g the user may have upgraded since the check.
+        current = installed_version()
+        if current and is_newer_version(state['latest'], current):
+            message = ('recent: version {} is available. Upgrade with '
+                       '`pip3 install --upgrade recent2`').format(state['latest'])
+            # Go to stderr so that the output of recent can still be copied and piped.
+            print(Term.WARNING + message + Term.ENDC, file=sys.stderr)
+        state['notified'] = True
+        write_version_check_state(state)
+    if now - state.get('last_checked', 0) > VERSION_CHECK_INTERVAL_DAYS * 24 * 60 * 60:
+        state['last_checked'] = now
+        # Save this before starting the check. If the check fails, e.g python cannot be
+        # started, it is not retried until the next interval.
+        write_version_check_state(state)
+        start_version_check_in_background()
 
 
 def main():
