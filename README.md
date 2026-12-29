@@ -48,7 +48,7 @@ See example usage at https://asciinema.org/a/271533
 
 ```sh
 > recent -h
-usage: recent [-h] [-n 20] [--status_num 0] [--successes_only]
+usage: recent [-h] [-n 20] [-C N] [--status_num 0] [--successes_only]
               [--failures_only] [-w /folder] [--cur_session_only]
               [-d 2016-10-01] [--return_self] [--char_limit 200]
               [--env key[:val]] [--hide_time] [--debug] [--detail]
@@ -65,6 +65,7 @@ positional arguments:
 optional arguments:
   -h, --help            show this help message and exit
   -n 20                 max results to return
+  -C N, --context N     show N commands before and after each match in its session
   --status_num 0, -stn 0
                         int exit status of the commands to return. -1 =>
                         return all.
@@ -104,7 +105,15 @@ Look at your current history using recent. Here are some examples on how to use 
 recent git
 # Look for git commit commands. Query via regexp mode.
 recent -re git.*commit
+# Show the two commands on each side of the last git commit in its shell session
+recent "git commit" -n 1 -C 2
 ```
+
+With `-C`, filters and `-n` select the matches before context is added.
+Overlapping windows show each history entry once, in chronological order.
+`--dedup` selects the latest occurrence of each matching command. The usual
+`--char_limit` and `--return_self` settings also apply to neighboring commands.
+Context queries require SQLite 3.25 or later.
 
 ### Less basic usage
 
