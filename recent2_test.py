@@ -125,6 +125,46 @@ class RecentTest(TestBase):
                                 return_value=return_value,
                                 pwd=pwd)
 
+    @tests_option("context")
+    def test_context(self):
+        self.initSession(42)
+        self.logCmd("before")
+        self.logCmd("hit one")
+        self.logCmd("other terminal", shell_pid=42)
+        self.logCmd("shared")
+        self.logCmd("hit two")
+        self.logCmd("after")
+        self.logCmd("too far")
+        self.check_without_ts(self.query("hit -C 1"),
+                              ["before", "hit one", "shared", "hit two", "after"])
+        self.check_without_ts(self.query("hit --context 1 -n 1"), ["shared", "hit two", "after"])
+        self.check_without_ts(self.query("hit -C 0"), ["hit one", "hit two"])
+        self.assertEqual(self.query("missing -C 2"), [])
+
+    def test_context_preserves_order_and_visibility(self):
+        for cmd in ["first", "recent hit", "x" * 401, "hit", "last"]:
+            self.logCmd(cmd, time_secs=100)
+        self.check_without_ts(self.query("hit -C 1"), ["first", "hit", "last"])
+        self.check_without_ts(self.query("hit -C 1 --return_self"),
+                              ["first", "recent hit", "hit", "last"])
+
+    def test_context_around_latest_duplicate(self):
+        for cmd in ["hit", "gap", "before", "hit", "after"]:
+            self.logCmd(cmd)
+        self.check_without_ts(self.query("hit --dedup -C 1"), ["before", "hit", "after"])
+
+    def test_context_with_status_filter(self):
+        self.logCmd("make")
+        self.logCmd("check", return_value=1)
+        self.logCmd("fix")
+        self.check_without_ts(self.query("check -so -C 1"), [])
+        failed = recent2.Term.FAIL + "check" + recent2.Term.ENDC
+        self.check_without_ts(self.query("check -fo -C 1"), ["make", failed, "fix"])
+
+    def test_negative_context(self):
+        with self.assertRaises(SystemExit):
+            self.query("hit -C -1")
+
     @tests_option("n")
     def test_tail(self):
         commands = ["command{}".format(i) for i in range(30)]

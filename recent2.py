@@ -102,6 +102,25 @@ class DB:
             order by command_dt desc limit ?
         )
         order by command_dt"""
+    # Select the latest matches first. A row belongs to the result if its
+    # same-session window contains a match, even if several windows overlap.
+    CONTEXT_TEMPLATE = """
+        with candidates as (
+            select rowid as id, command_dt, {occurrence} as occurrence
+            from commands {filters}
+        ), matches as (
+            select id from candidates where occurrence = 1
+            order by command_dt desc, id desc limit ?
+        ), history as (
+            select rowid as id, *,
+                max(rowid in (select id from matches)) over (
+                    partition by session order by command_dt, rowid
+                    rows between ? preceding and ? following
+                ) as in_context
+            from commands where {visible}
+        )
+        select command_dt,command,pid,return_val,pwd,session,json_data
+        from history where in_context order by command_dt, id"""
     GET_SESSION_SEQUENCE = """select sequence from sessions where session = ?"""
 
     # Setup: Create tables.
@@ -562,6 +581,9 @@ def import_bash_history():
 # Returns a list of queries to run for the given args
 # Return type: List(Pair(query, List(query_string)))
 def query_builder(args, failure_exit_func):
+    if args.context < 0:
+        print(Term.FAIL + '--context must be non-negative' + Term.ENDC)
+        failure_exit_func(1)
     if args.re and args.sql:
         print(Term.FAIL + 'Only one of -re and -sql should be set' + Term.ENDC)
         failure_exit_func(1)
@@ -584,9 +606,10 @@ def query_builder(args, failure_exit_func):
     if args.status_num != -1:
         filters.append('return_val == ?')
         parameters.append(args.status_num)
+    # Hidden commands should neither appear in context nor consume a slot.
+    visible = ['length(command) <= ?']
     if not args.return_self:
-        # Dont return recent commands unless user asks for it.
-        filters.append("""command not like 'recent%'""")
+        visible.append("command not like 'recent%'")
     if args.pattern:
         if args.re:
             filters.append('command REGEXP ?')
@@ -610,7 +633,8 @@ def query_builder(args, failure_exit_func):
         else:
             filters.append('json_extract(json_data, "$.env.{}") = ?'.format(split[0]))
             parameters.append(split[1])
-    filters.append('length(command) <= {}'.format(args.char_limit))
+    filters.extend(visible)
+    parameters.append(args.char_limit)
     try:
         n = int(args.n)
         parameters.append(n)
@@ -622,8 +646,17 @@ def query_builder(args, failure_exit_func):
     if not args.nocase:
         # No params required for case on query.
         ret.append((DB.CASE_ON, []))
-    query_and_params = query.replace('where', where), parameters
-    ret.append(query_and_params)
+    if args.context:
+        occurrence = '1'
+        if args.dedup:
+            occurrence = ('row_number() over (partition by command '
+                          'order by command_dt desc, rowid desc)')
+        query = DB.CONTEXT_TEMPLATE.format(filters=where, occurrence=occurrence,
+                                           visible=' and '.join(visible))
+        parameters.extend([args.context, args.context, args.char_limit])
+    else:
+        query = query.replace('where', where)
+    ret.append((query, parameters))
     return ret
 
 
@@ -649,6 +682,8 @@ def make_arg_parser_for_recent():
     parser = argparse.ArgumentParser(description=description, epilog=epilog)
     parser.add_argument('pattern', nargs='?', default='', help='optional pattern to search')
     parser.add_argument('-n', metavar='20', help='max results to return', default=20)
+    parser.add_argument('-C', '--context', type=int, default=0, metavar='N',
+                        help='show N commands before and after each match in its session')
 
     # Filters for command success/failure.
     parser.add_argument('--status_num',
@@ -680,6 +715,7 @@ def make_arg_parser_for_recent():
     parser.add_argument('--char_limit',
                         '-cl',
                         metavar='200',
+                        type=int,
                         help='Ignore commands longer than this.',
                         default=400)
     parser.add_argument('--env',
@@ -771,6 +807,8 @@ def handle_recent_command(args, failure_exit_func):
         else:
             message = LOGGING_TURNED_OFF
         print(Term.WARNING + message + Term.ENDC, file=sys.stderr)
+    # Reject invalid filters before opening a database connection.
+    queries = query_builder(args, failure_exit_func)
     conn = create_connection()
     # Install REGEXP sqlite UDF.
     conn.create_function("REGEXP", 2, regexp)
@@ -788,9 +826,10 @@ def handle_recent_command(args, failure_exit_func):
     detail_results = []
     columns_to_print = set(args.columns.split(','))
     columns_to_print.update(['command_dt', 'command', 'return_val'])
-    for query, parameters in query_builder(args, failure_exit_func):
+    for query, parameters in queries:
         for row in c.execute(query, parameters):
-            query_columns = DB.TAIL_N_ROWS_DEDUP_COLUMNS if args.dedup else DB.TAIL_N_ROWS_COLUMNS
+            query_columns = (DB.TAIL_N_ROWS_DEDUP_COLUMNS
+                             if args.dedup and not args.context else DB.TAIL_N_ROWS_COLUMNS)
             row_dict = {
                 query_columns[i]: row[i]
                 for i in range(len(row))
